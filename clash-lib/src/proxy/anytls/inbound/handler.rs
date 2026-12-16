@@ -169,7 +169,7 @@ async fn handle_stream(
     mut sess: Session,
     dispatcher: &Dispatcher,
 ) -> io::Result<()> {
-    let request = read_request(&mut stream, sess.source.into());
+    let request = read_request(&mut stream, &sess);
     let (destination, udp) = timeout(HANDSHAKE_TIMEOUT, request).await??;
     sess.destination = destination;
     if udp.is_some() {
@@ -189,7 +189,7 @@ async fn handle_stream(
 /// The destination of a stream, and the codec of its packets if it is UDP.
 async fn read_request(
     stream: &mut AnyStream,
-    source: SocksAddr,
+    sess: &Session,
 ) -> io::Result<(SocksAddr, Option<UotCodec>)> {
     let destination = SocksAddr::read_from(stream).await?;
     if destination.host() != UDP_OVER_TCP_V2_MAGIC_HOST {
@@ -199,7 +199,8 @@ async fn read_request(
     let is_connect = stream.read_u8().await? != 0;
     let destination = SocksAddr::read_from(stream).await?;
     let codec = UotCodec {
-        source,
+        user: sess.inbound_user.clone(),
+        source: sess.source.into(),
         destination: is_connect.then(|| destination.clone()),
     };
     Ok((destination, Some(codec)))

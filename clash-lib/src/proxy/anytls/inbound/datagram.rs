@@ -18,6 +18,7 @@ const FAMILIES: [u8; 3] =
 /// `u16 length | payload`, after the address of the remote unless the stream
 /// has a fixed destination.
 pub(super) struct UotCodec {
+    pub user: Option<String>,
     pub source: SocksAddr,
     pub destination: Option<SocksAddr>,
 }
@@ -62,11 +63,12 @@ impl Decoder for UotCodec {
             }
         };
         packet.advance(header_len);
-        Ok(Some(UdpPacket::new(
-            packet.to_vec(),
-            self.source.clone(),
-            destination,
-        )))
+        Ok(Some(UdpPacket {
+            data: packet.to_vec(),
+            src_addr: self.source.clone(),
+            dst_addr: destination,
+            inbound_user: self.user.clone(),
+        }))
     }
 }
 
@@ -106,6 +108,7 @@ mod tests {
     #[test]
     fn packets_carry_their_address() -> anyhow::Result<()> {
         let mut codec = UotCodec {
+            user: Some("alice".to_owned()),
             source: source(),
             destination: None,
         };
@@ -136,6 +139,7 @@ mod tests {
             assert_eq!(packet.data, b"hi");
             assert_eq!(packet.src_addr, source());
             assert_eq!(packet.dst_addr, address);
+            assert_eq!(packet.inbound_user.as_deref(), Some("alice"));
 
             let reply = UdpPacket::new(packet.data, address, source());
             codec.encode(reply, &mut buf)?;
@@ -149,6 +153,7 @@ mod tests {
     fn a_fixed_destination_is_not_repeated() -> anyhow::Result<()> {
         let destination = SocksAddr::Domain("test".to_owned(), 53);
         let mut codec = UotCodec {
+            user: Some("alice".to_owned()),
             source: source(),
             destination: Some(destination.clone()),
         };
@@ -158,6 +163,7 @@ mod tests {
             .ok_or_else(|| anyhow::anyhow!("no packet"))?;
         assert_eq!(packet.src_addr, source());
         assert_eq!(packet.dst_addr, destination);
+        assert_eq!(packet.inbound_user.as_deref(), Some("alice"));
         codec.encode(packet, &mut buf)?;
         assert_eq!(&buf[..], b"\x00\x02hi");
         Ok(())
