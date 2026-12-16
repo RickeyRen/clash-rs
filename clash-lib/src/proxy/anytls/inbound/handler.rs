@@ -11,13 +11,14 @@ use tokio::{
 use tokio_rustls::TlsAcceptor;
 use tracing::{debug, warn};
 
-use super::user::UserMap;
+use super::{datagram::UotCodec, user::UserMap};
 use crate::{
     Dispatcher,
     common::socket_mark::SocketMark,
     proxy::{
         AnyStream,
-        anytls::{framing::UDP_OVER_TCP_V2_MAGIC_HOST, new_datagram, session},
+        anytls::{framing::UDP_OVER_TCP_V2_MAGIC_HOST, session},
+        datagram::FramedDatagram,
     },
     session::{Network, Session, SocksAddr, Type},
 };
@@ -158,12 +159,16 @@ async fn handle_stream(
     mut sess: Session,
     dispatcher: &Dispatcher,
 ) -> io::Result<()> {
-    (sess.network, sess.destination) =
-        timeout(HANDSHAKE_TIMEOUT, read_destination(&mut stream)).await??;
+    let request = read_request(&mut stream, sess.source.into());
+    let (destination, udp) = timeout(HANDSHAKE_TIMEOUT, request).await??;
+    sess.destination = destination;
+    if udp.is_some() {
+        sess.network = Network::Udp;
+    }
     debug!("anytls inbound accepted {sess}");
 
-    if sess.network == Network::Udp {
-        let datagram = new_datagram(stream, sess.destination.clone());
+    if let Some(codec) = udp {
+        let datagram = FramedDatagram::new(stream, codec, "anytls inbound");
         let _ = dispatcher.dispatch_datagram(sess, Box::new(datagram)).await;
     } else {
         dispatcher.dispatch_stream(sess, stream).await;
@@ -171,18 +176,23 @@ async fn handle_stream(
     Ok(())
 }
 
-async fn read_destination(
+/// The destination of a stream, and the codec of its packets if it is UDP.
+async fn read_request(
     stream: &mut AnyStream,
-) -> io::Result<(Network, SocksAddr)> {
+    source: SocksAddr,
+) -> io::Result<(SocksAddr, Option<UotCodec>)> {
     let destination = SocksAddr::read_from(stream).await?;
     if destination.host() != UDP_OVER_TCP_V2_MAGIC_HOST {
-        return Ok((Network::Tcp, destination));
+        return Ok((destination, None));
     }
     // UDP over TCP v2: `isConnect | destination`.
-    if stream.read_u8().await? != 1 {
-        return Err(io::Error::other("UDP over TCP needs the connect mode"));
-    }
-    Ok((Network::Udp, SocksAddr::read_from(stream).await?))
+    let is_connect = stream.read_u8().await? != 0;
+    let destination = SocksAddr::read_from(stream).await?;
+    let codec = UotCodec {
+        source,
+        destination: is_connect.then(|| destination.clone()),
+    };
+    Ok((destination, Some(codec)))
 }
 
 #[cfg(test)]
