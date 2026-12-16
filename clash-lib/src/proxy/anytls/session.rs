@@ -110,7 +110,8 @@ impl Writer {
 #[derive(Clone)]
 struct StreamSlot {
     app: Arc<AsyncMutex<WriteHalf<DuplexStream>>>,
-    acked: Arc<AtomicBool>,
+    /// The server has reacted to the stream.
+    answered: Arc<AtomicBool>,
     done: CancellationToken,
 }
 
@@ -129,6 +130,7 @@ impl Shared {
 
     fn end_stream(&self, id: u32) {
         if let Some(slot) = self.streams().remove(&id) {
+            slot.answered.store(true, Ordering::Relaxed);
             slot.done.cancel();
         }
     }
@@ -159,7 +161,7 @@ impl Shared {
                 CMD_FIN => self.end_stream(id),
                 CMD_SYNACK if data.is_empty() => {
                     if let Some(slot) = self.streams().get(&id) {
-                        slot.acked.store(true, Ordering::Relaxed);
+                        slot.answered.store(true, Ordering::Relaxed);
                     }
                 }
                 CMD_SYNACK => {
@@ -330,10 +332,10 @@ impl Session {
         let (relay_read, relay_write) = tokio::io::split(relay);
         let slot = StreamSlot {
             app: Arc::new(AsyncMutex::new(relay_write)),
-            acked: Default::default(),
+            answered: Default::default(),
             done: shared.closed.child_token(),
         };
-        let (acked, done) = (slot.acked.clone(), slot.done.clone());
+        let (answered, done) = (slot.answered.clone(), slot.done.clone());
         shared.streams().insert(id, slot);
 
         let mut frames = BytesMut::new();
@@ -353,13 +355,17 @@ impl Session {
 
         // The first stream follows a handshake, so the server is there.
         let expect_ack = id > 1 && self.is_reusable();
-        shared.send(&frames).await?;
+        let sent = tokio::time::timeout(SYNACK_TIMEOUT, shared.send(&frames)).await;
+        if sent.is_err() {
+            shared.closed.cancel();
+        }
+        sent??;
 
         tokio::spawn(async move {
             let ack_timeout = async {
                 if expect_ack {
                     tokio::time::sleep(SYNACK_TIMEOUT).await;
-                    if !acked.load(Ordering::Relaxed) {
+                    if !answered.load(Ordering::Relaxed) {
                         return;
                     }
                 }
@@ -375,6 +381,10 @@ impl Session {
                     debug!("anytls {} stream {id} got no reply", shared.name);
                     shared.closed.cancel();
                 }
+            }
+            if expect_ack && !answered.load(Ordering::Relaxed) {
+                // It may be dead, so do not let the next stream wait for it.
+                shared.closed.cancel();
             }
             shared.end_stream(id);
             on_end(self);
@@ -592,6 +602,31 @@ pub(super) mod tests {
         write_frame(&mut server, CMD_SYNACK, id, b"refused").await?;
         assert_eq!(stream.read(&mut [0; 1]).await?, 0);
         assert!(!session.is_closed());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn session_that_never_answered_is_closed() -> anyhow::Result<()> {
+        let (session, mut server) = connected().await?;
+        drop(open(&session, &mut server).await?);
+        assert_eq!(next_frame(&mut server).await?, (CMD_FIN, 1, vec![]));
+        assert!(!session.is_closed(), "the first stream needs no reply");
+
+        drop(open(&session, &mut server).await?);
+        session.closed().await;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn opening_a_stream_does_not_wait_forever() -> anyhow::Result<()> {
+        let (client, _server) = duplex(40);
+        let session =
+            Session::connect("test", Box::new(client), "secret", no_padding())
+                .await?;
+        // The buffer has no room for the frames, and nobody reads it.
+        let opened = session.clone().open_stream(&destination()?, drop).await;
+        assert!(opened.is_err());
+        assert!(session.is_closed());
         Ok(())
     }
 

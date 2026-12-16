@@ -218,7 +218,6 @@ impl Handler {
 
     /// The dialer of this proxy, if it has a `dialer-proxy`.
     fn dialer(&self) -> Option<&dyn RemoteConnector> {
-        self.support_dialer()?;
         let dialer = self.connector.get()?;
         debug!("{:?} is connecting via {:?}", self, dialer);
         Some(dialer.as_ref())
@@ -544,7 +543,8 @@ mod tests {
 
     // ---- session reuse tests ----
 
-    /// Echoes every stream, and reports the stream ids by connection.
+    /// Echoes every stream, and reports the stream ids by connection. 0 is the
+    /// end of the connection.
     async fn echo_server(
         version: u8,
     ) -> io::Result<(
@@ -559,7 +559,11 @@ mod tests {
                 let Ok((tcp, _)) = listener.accept().await else {
                     return;
                 };
-                tokio::spawn(serve(tcp, version, connection, opened.clone()));
+                let opened = opened.clone();
+                tokio::spawn(async move {
+                    let _ = serve(tcp, version, connection, opened.clone()).await;
+                    let _ = opened.send((connection, 0));
+                });
             }
         });
         Ok((addr, streams))
@@ -651,6 +655,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn udp_reuses_idle_sessions() -> anyhow::Result<()> {
+        let (addr, mut opened) = echo_server(2).await?;
+        let handler = handler_for(addr);
+        let sess = Session {
+            destination: SocksAddr::try_from(("1.1.1.1".to_owned(), 53))?,
+            ..Default::default()
+        };
+        for id in 1..=2 {
+            let resolver = Arc::new(crate::app::dns::SystemResolver::new(false)?);
+            let mut datagram = handler.connect_datagram(&sess, resolver).await?.io;
+            datagram
+                .send(UdpPacket {
+                    data: vec![0; 300],
+                    ..Default::default()
+                })
+                .await?;
+            // The server echoes the connect request too. Its first two bytes
+            // read as a length of 257, which this packet fills.
+            assert!(datagram.next().await.is_some());
+            assert_eq!(opened.recv().await, Some((0, id)));
+            drop(datagram);
+            idle_sessions(&handler, 1).await?;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
     async fn does_not_reuse_sessions_of_version_1_servers() -> anyhow::Result<()> {
         let (addr, mut opened) = echo_server(1).await?;
         let handler = handler_for(addr);
@@ -660,6 +691,7 @@ mod tests {
             stream.shutdown().await?;
             assert_eq!(stream.read(&mut [0; 1]).await?, 0);
             assert_eq!(opened.recv().await, Some((connection, 1)));
+            assert_eq!(opened.recv().await, Some((connection, 0)));
         }
         Ok(())
     }
@@ -683,7 +715,9 @@ mod tests {
                 .await?
                 .io;
             echo(&mut stream).await?;
+            drop(stream);
             assert_eq!(opened.recv().await, Some((connection, 1)));
+            assert_eq!(opened.recv().await, Some((connection, 0)));
         }
         assert_eq!(handler.pool.len(), 0);
         Ok(())
@@ -818,9 +852,6 @@ mod tests {
             pool: Default::default(),
         };
         let handler = Arc::new(Handler::new(opts));
-        handler
-            .register_connector(GLOBAL_DIRECT_CONNECTOR.clone())
-            .await;
         run_test_suites_and_cleanup(handler, runner, Suite::all()).await
     }
 }

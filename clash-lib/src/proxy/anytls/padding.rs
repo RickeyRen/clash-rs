@@ -1,7 +1,7 @@
 //! AnyTLS padding scheme: how the first packets of a session are split and
 //! padded.
 
-use std::{collections::HashMap, ops::RangeInclusive};
+use std::{collections::HashMap, ops::Range};
 
 use crate::common::utils::{md5_str, rand_range};
 
@@ -18,7 +18,7 @@ const DEFAULT_SCHEME: &str = "stop=8
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Rule {
-    Size(RangeInclusive<u16>),
+    Size(Range<u16>),
     Check,
 }
 
@@ -29,7 +29,9 @@ impl Rule {
         }
         let (a, b) = rule.split_once('-')?;
         let (a, b): (u16, u16) = (a.parse().ok()?, b.parse().ok()?);
-        (a > 0 && b > 0).then(|| Self::Size(a.min(b)..=a.max(b)))
+        // Like anytls-go, `a-b` never gives `b`, unless both are the same.
+        let (min, max) = (a.min(b), a.max(b));
+        (min > 0).then(|| Self::Size(min..max.max(min.saturating_add(1))))
     }
 }
 
@@ -116,7 +118,7 @@ mod tests {
         let scheme = PaddingScheme::default();
         assert_eq!(scheme.stop, 8);
         assert_eq!(scheme.auth_padding(), 30);
-        assert!(matches!(scheme.chunks(1)[..], [Chunk::Size(100..=400)]));
+        assert!(matches!(scheme.chunks(1)[..], [Chunk::Size(100..400)]));
         assert_eq!(scheme.chunks(2).len(), 9);
         assert_eq!(scheme.chunks(2)[1], Chunk::Check);
         assert!(scheme.chunks(8).is_empty());
