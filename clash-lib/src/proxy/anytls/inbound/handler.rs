@@ -98,6 +98,11 @@ fn current_user(
     users.borrow().get(hash).cloned()
 }
 
+/// Waits until [`current_user`] is None.
+async fn revoked(mut users: watch::Receiver<Arc<UserMap>>, hash: [u8; 32]) {
+    let _ = users.wait_for(|users| !users.contains_key(&hash)).await;
+}
+
 /// What the streams of all connections share.
 #[derive(Clone)]
 pub(super) struct Inbound {
@@ -153,8 +158,10 @@ impl Inbound {
                 ..Default::default()
             };
             let dispatcher = self.dispatcher.clone();
+            let revoked = revoked(self.users.clone(), hash);
             tokio::spawn(async move {
-                if let Err(err) = handle_stream(stream, sess, &dispatcher).await {
+                let handled = handle_stream(stream, sess, &dispatcher, revoked);
+                if let Err(err) = handled.await {
                     debug!("anytls inbound stream from {src_addr} failed: {err}");
                 }
             });
@@ -168,6 +175,7 @@ async fn handle_stream(
     mut stream: AnyStream,
     mut sess: Session,
     dispatcher: &Dispatcher,
+    revoked: impl Future<Output = ()>,
 ) -> io::Result<()> {
     let request = read_request(&mut stream, &sess);
     let (destination, udp) = timeout(HANDSHAKE_TIMEOUT, request).await??;
@@ -179,7 +187,11 @@ async fn handle_stream(
 
     if let Some(codec) = udp {
         let datagram = FramedDatagram::new(stream, codec, "anytls inbound");
-        let _ = dispatcher.dispatch_datagram(sess, Box::new(datagram)).await;
+        // Its packets may go to new destinations, so it ends with the user.
+        tokio::select! {
+            () = dispatcher.datagram_session(sess, Box::new(datagram), None) => {}
+            () = revoked => {}
+        }
     } else {
         dispatcher.dispatch_stream(sess, stream).await;
     }
@@ -209,6 +221,7 @@ async fn read_request(
 #[cfg(test)]
 mod tests {
     use crate::proxy::anytls::inbound::tls::build_tls_acceptor;
+    use futures::FutureExt;
     use sha2::Digest;
     use std::sync::Arc;
     use tokio::{
@@ -221,19 +234,24 @@ mod tests {
         crate::setup_default_crypto_provider();
     }
 
-    #[test]
-    fn sessions_end_with_their_user_and_listener() {
+    #[tokio::test]
+    async fn sessions_end_with_their_user_and_listener() {
         let hash = [1; 32];
         let map = Arc::new(super::UserMap::from([(hash, "user".to_owned())]));
         let (sender, users) = tokio::sync::watch::channel(map.clone());
         let user = || super::current_user(&users, &hash);
+        let revoked = || super::revoked(users.clone(), hash);
         assert_eq!(user().as_deref(), Some("user"));
+        assert!(revoked().now_or_never().is_none());
         sender.send_replace(Default::default());
         assert_eq!(user(), None);
+        revoked().await;
         sender.send_replace(map);
         assert_eq!(user().as_deref(), Some("user"));
+        let waiting = revoked();
         drop(sender);
         assert_eq!(user(), None);
+        waiting.await;
     }
 
     /// Tests that unauthenticated connections are forwarded to the fallback
