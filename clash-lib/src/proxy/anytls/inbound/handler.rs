@@ -98,9 +98,15 @@ fn current_user(
     users.borrow().get(hash).cloned()
 }
 
-/// Waits until [`current_user`] is None.
-async fn revoked(mut users: watch::Receiver<Arc<UserMap>>, hash: [u8; 32]) {
-    let _ = users.wait_for(|users| !users.contains_key(&hash)).await;
+/// Waits until [`current_user`] is no longer `user`.
+async fn revoked(
+    mut users: watch::Receiver<Arc<UserMap>>,
+    hash: [u8; 32],
+    user: String,
+) {
+    let _ = users
+        .wait_for(|users| users.get(&hash) != Some(&user))
+        .await;
 }
 
 /// What the streams of all connections share.
@@ -150,6 +156,7 @@ impl Inbound {
                 debug!("anytls inbound: {src_addr} is no longer allowed");
                 return false;
             };
+            let revoked = revoked(self.users.clone(), hash, user.clone());
             let sess = Session {
                 typ: Type::Anytls,
                 source: src_addr,
@@ -158,7 +165,6 @@ impl Inbound {
                 ..Default::default()
             };
             let dispatcher = self.dispatcher.clone();
-            let revoked = revoked(self.users.clone(), hash);
             tokio::spawn(async move {
                 let handled = handle_stream(stream, sess, &dispatcher, revoked);
                 if let Err(err) = handled.await {
@@ -240,11 +246,14 @@ mod tests {
         let map = Arc::new(super::UserMap::from([(hash, "user".to_owned())]));
         let (sender, users) = tokio::sync::watch::channel(map.clone());
         let user = || super::current_user(&users, &hash);
-        let revoked = || super::revoked(users.clone(), hash);
+        let revoked = || super::revoked(users.clone(), hash, "user".to_owned());
         assert_eq!(user().as_deref(), Some("user"));
         assert!(revoked().now_or_never().is_none());
         sender.send_replace(Default::default());
         assert_eq!(user(), None);
+        revoked().await;
+        let renamed = super::UserMap::from([(hash, "other".to_owned())]);
+        sender.send_replace(Arc::new(renamed));
         revoked().await;
         sender.send_replace(map);
         assert_eq!(user().as_deref(), Some("user"));
