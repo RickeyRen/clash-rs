@@ -87,6 +87,16 @@ async fn authenticate(
     Ok((stream, hash, known))
 }
 
+/// None if the user was removed or the listener has stopped. Sessions may
+/// outlive both.
+fn current_user(
+    users: &watch::Receiver<Arc<UserMap>>,
+    hash: &[u8; 32],
+) -> Option<String> {
+    users.has_changed().ok()?;
+    users.borrow().get(hash).cloned()
+}
+
 /// What the streams of all connections share.
 #[derive(Clone)]
 pub(super) struct Inbound {
@@ -130,10 +140,9 @@ impl Inbound {
 
         let name = format!("inbound {src_addr}");
         session::serve(&name, Box::new(stream), move |stream| {
-            // The session may outlive the user.
-            let Some(user) = self.users.borrow().get(&hash).cloned() else {
-                debug!("anytls inbound: the user of {src_addr} was removed");
-                return;
+            let Some(user) = current_user(&self.users, &hash) else {
+                debug!("anytls inbound: {src_addr} is no longer allowed");
+                return false;
             };
             let sess = Session {
                 typ: Type::Anytls,
@@ -148,6 +157,7 @@ impl Inbound {
                     debug!("anytls inbound stream from {src_addr} failed: {err}");
                 }
             });
+            true
         })
         .await;
     }
@@ -198,6 +208,21 @@ mod tests {
 
     fn install_crypto_provider() {
         crate::setup_default_crypto_provider();
+    }
+
+    #[test]
+    fn sessions_end_with_their_user_and_listener() {
+        let hash = [1; 32];
+        let map = Arc::new(super::UserMap::from([(hash, "user".to_owned())]));
+        let (sender, users) = tokio::sync::watch::channel(map.clone());
+        let user = || super::current_user(&users, &hash);
+        assert_eq!(user().as_deref(), Some("user"));
+        sender.send_replace(Default::default());
+        assert_eq!(user(), None);
+        sender.send_replace(map);
+        assert_eq!(user().as_deref(), Some("user"));
+        drop(sender);
+        assert_eq!(user(), None);
     }
 
     /// Tests that unauthenticated connections are forwarded to the fallback

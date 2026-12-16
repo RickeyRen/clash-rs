@@ -34,7 +34,8 @@ use crate::{proxy::AnyStream, session::SocksAddr};
 
 /// How long a reused session may take to acknowledge a stream.
 const SYNACK_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long a send may go on after the peer has ended its stream.
+/// How long a send may go on after the peer has ended its stream, and how long
+/// a stream may hold up the others.
 const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The scheme for new sessions. The server may replace it.
@@ -131,8 +132,8 @@ struct Shared {
 enum Role {
     /// Takes padding schemes from the server.
     Client(Arc<CurrentPadding>),
-    /// Passes on the streams that the client opens.
-    Server(Box<dyn Fn(AnyStream) + Send + Sync>),
+    /// Passes on the streams that the client opens. False ends the session.
+    Server(Box<dyn Fn(AnyStream) -> bool + Send + Sync>),
 }
 
 /// The value of `key` in a settings frame.
@@ -220,6 +221,15 @@ impl Shared {
         result
     }
 
+    /// Closes the session if sending takes longer than `limit`.
+    async fn send_within(&self, limit: Duration, frames: &[u8]) -> io::Result<()> {
+        let sent = tokio::time::timeout(limit, self.send(frames)).await;
+        if sent.is_err() {
+            self.closed.cancel();
+        }
+        sent?
+    }
+
     /// Sends for a stream. Closes the session if this is still stuck long
     /// after the stream's end.
     async fn send_for(
@@ -248,7 +258,7 @@ impl Shared {
         loop {
             let (cmd, id, data) = read_frame(&mut remote).await?;
             match cmd {
-                CMD_PSH => self.deliver(id, &data).await,
+                CMD_PSH => self.deliver(id, &data).await?,
                 CMD_FIN => self.end_stream(id),
                 CMD_ALERT => {
                     warn!(
@@ -318,7 +328,7 @@ impl Shared {
         cmd: u8,
         id: u32,
         data: &[u8],
-        accept: &(dyn Fn(AnyStream) + Send + Sync),
+        accept: &(dyn Fn(AnyStream) -> bool + Send + Sync),
     ) -> io::Result<bool> {
         match cmd {
             CMD_SETTINGS if self.peer_version.get().is_none() => {
@@ -357,7 +367,7 @@ impl Shared {
                     }
                     shared.end_stream(id);
                 });
-                accept(Box::new(app));
+                return Ok(accept(Box::new(app)));
             }
             _ => {}
         }
@@ -372,26 +382,45 @@ impl Shared {
     ) -> io::Result<()> {
         if self.peer_is_v2() {
             // The outcome of the dial is not known here.
-            self.send_for(&slot.done, &encode_frame(CMD_SYNACK, id, &[])?)
+            self.send_within(STALL_TIMEOUT, &encode_frame(CMD_SYNACK, id, &[])?)
                 .await?;
         }
         self.forward(id, relay_read, slot.done).await
     }
 
-    async fn deliver(&self, id: u32, data: &[u8]) {
+    /// Waits for the app, as the protocol has no flow control per stream. Ends
+    /// a stream that takes nothing for too long while there are others.
+    async fn deliver(self: &Arc<Self>, id: u32, mut data: &[u8]) -> io::Result<()> {
         let Some(slot) = self.streams().get(&id).cloned() else {
-            return;
+            return Ok(());
         };
         let mut app = slot.app.lock().await;
-        tokio::select! {
-            biased;
-            _ = slot.done.cancelled() => {}
-            result = app.write_all(data) => {
-                if let Err(err) = result {
+        while !data.is_empty() {
+            let written = tokio::select! {
+                biased;
+                _ = slot.done.cancelled() => return Ok(()),
+                written = tokio::time::timeout(STALL_TIMEOUT, app.write(data)) => written,
+            };
+            match written {
+                Ok(Ok(n)) => data = &data[n..],
+                Ok(Err(err)) => {
                     debug!("anytls {} stream {id} is gone: {err}", self.name);
+                    return Ok(());
                 }
+                Err(_) if self.streams().len() > 1 => {
+                    debug!("anytls {} stream {id} holds up the others", self.name);
+                    self.end_stream(id);
+                    let shared = self.clone();
+                    let fin = encode_frame(CMD_FIN, id, &[])?;
+                    tokio::spawn(async move {
+                        let _ = shared.send_within(STALL_TIMEOUT, &fin).await;
+                    });
+                    return Ok(());
+                }
+                Err(_) => {}
             }
         }
+        Ok(())
     }
 
     /// Forwards what the app writes until either side ends the stream.
@@ -420,12 +449,12 @@ impl Shared {
 }
 
 /// Serves an authenticated client over `stream` until the session ends.
-/// `accept` gets each stream that the client opens. Streams start with the
-/// destination.
+/// `accept` gets each stream that the client opens, and ends the session by
+/// returning false. Streams start with the destination.
 pub(super) async fn serve(
     name: &str,
     stream: AnyStream,
-    accept: impl Fn(AnyStream) + Send + Sync + 'static,
+    accept: impl Fn(AnyStream) -> bool + Send + Sync + 'static,
 ) {
     let (read, io) = tokio::io::split(stream);
     let writer = Writer {
@@ -526,11 +555,7 @@ impl Session {
 
         // The first stream follows a handshake, so the server is there.
         let expect_ack = id > 1 && self.is_reusable();
-        let sent = tokio::time::timeout(SYNACK_TIMEOUT, shared.send(&frames)).await;
-        if sent.is_err() {
-            shared.closed.cancel();
-        }
-        sent??;
+        shared.send_within(SYNACK_TIMEOUT, &frames).await?;
 
         tokio::spawn(async move {
             let ack_timeout = async {
@@ -869,6 +894,7 @@ pub(super) mod tests {
                     let (mut read, mut write) = tokio::io::split(stream);
                     tokio::io::copy(&mut read, &mut write).await
                 });
+                true
             })
             .await;
         });
@@ -934,6 +960,68 @@ pub(super) mod tests {
             drop(stream);
             assert!(end.await?);
         }
+        Ok(())
+    }
+
+    /// Serves one end of a connection. Keeps the streams without reading them.
+    fn stalled_server(buffer: usize) -> DuplexStream {
+        let (client, server) = duplex(buffer);
+        tokio::spawn(async move {
+            let streams = Mutex::new(Vec::new());
+            serve("test", Box::new(server), move |stream| {
+                streams
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push(stream);
+                true
+            })
+            .await;
+        });
+        client
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stalled_stream_ends_only_if_it_holds_up_others() -> anyhow::Result<()> {
+        let mut client = stalled_server(1 << 20);
+        write_frame(&mut client, CMD_SETTINGS, 0, b"v=1").await?;
+        write_frame(&mut client, CMD_SYN, 1, &[]).await?;
+        let chunk = vec![0; u16::MAX as usize];
+        for _ in 0..=duplex_buffer_size() / chunk.len() {
+            write_frame(&mut client, CMD_PSH, 1, &chunk).await?;
+        }
+        let wait = STALL_TIMEOUT * 3;
+        let frame = tokio::time::timeout(wait, read_frame(&mut client)).await;
+        assert!(frame.is_err(), "a stream on its own may stall");
+
+        let mut client = stalled_server(1 << 20);
+        write_frame(&mut client, CMD_SETTINGS, 0, b"v=1").await?;
+        for id in [1, 2] {
+            write_frame(&mut client, CMD_SYN, id, &[]).await?;
+        }
+        for _ in 0..=duplex_buffer_size() / chunk.len() {
+            write_frame(&mut client, CMD_PSH, 1, &chunk).await?;
+        }
+        write_frame(&mut client, CMD_HEART_REQUEST, 0, &[]).await?;
+        let mut frames = vec![
+            tokio::time::timeout(wait, read_frame(&mut client)).await??,
+            tokio::time::timeout(wait, read_frame(&mut client)).await??,
+        ];
+        frames.sort();
+        assert_eq!(
+            frames,
+            [(CMD_FIN, 1, vec![]), (CMD_HEART_RESPONSE, 0, vec![])]
+        );
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stuck_synack_closes_the_session() -> anyhow::Result<()> {
+        // Room for the server settings, but not for the SYNACK.
+        let mut client = stalled_server(FRAME_HEADER_LEN + 5);
+        write_frame(&mut client, CMD_SETTINGS, 0, b"v=2").await?;
+        write_frame(&mut client, CMD_SYN, 1, &[]).await?;
+        tokio::time::sleep(STALL_TIMEOUT * 2).await;
+        assert!(write_frame(&mut client, CMD_SYN, 2, &[]).await.is_err());
         Ok(())
     }
 
