@@ -34,6 +34,8 @@ use crate::{proxy::AnyStream, session::SocksAddr};
 
 /// How long a reused session may take to acknowledge a stream.
 const SYNACK_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a send may go on after the peer has ended its stream.
+const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The scheme for new sessions. The server may replace it.
 #[derive(Default)]
@@ -121,6 +123,8 @@ struct Shared {
     streams: Mutex<HashMap<u32, StreamSlot>>,
     /// From the settings of the peer.
     peer_version: OnceLock<u32>,
+    /// A heartbeat reply is waiting to be sent.
+    heartbeat: AtomicBool,
     closed: CancellationToken,
 }
 
@@ -146,6 +150,7 @@ impl Shared {
             writer: AsyncMutex::new(writer),
             streams: Default::default(),
             peer_version: OnceLock::new(),
+            heartbeat: AtomicBool::new(false),
             closed: CancellationToken::new(),
         })
     }
@@ -215,6 +220,26 @@ impl Shared {
         result
     }
 
+    /// Sends for a stream. Closes the session if this is still stuck long
+    /// after the stream's end.
+    async fn send_for(
+        &self,
+        done: &CancellationToken,
+        frames: &[u8],
+    ) -> io::Result<()> {
+        tokio::select! {
+            biased;
+            result = self.send(frames) => result,
+            _ = async {
+                done.cancelled().await;
+                tokio::time::sleep(STALL_TIMEOUT).await;
+            } => {
+                self.closed.cancel();
+                Err(io::ErrorKind::TimedOut.into())
+            }
+        }
+    }
+
     async fn read_frames(
         self: &Arc<Self>,
         mut remote: ReadHalf<AnyStream>,
@@ -233,11 +258,17 @@ impl Shared {
                     );
                     return Ok(());
                 }
-                CMD_HEART_REQUEST => {
+                // Requests that come while a reply waits get no other one.
+                CMD_HEART_REQUEST
+                    if !self.heartbeat.swap(true, Ordering::Relaxed) =>
+                {
                     // Not awaited: a full send buffer must not stop reading.
                     let shared = self.clone();
                     let reply = encode_frame(CMD_HEART_RESPONSE, id, &[])?;
-                    tokio::spawn(async move { shared.send(&reply).await });
+                    tokio::spawn(async move {
+                        let _ = shared.send(&reply).await;
+                        shared.heartbeat.store(false, Ordering::Relaxed);
+                    });
                 }
                 _ => match role {
                     Role::Client(padding) => {
@@ -341,7 +372,8 @@ impl Shared {
     ) -> io::Result<()> {
         if self.peer_is_v2() {
             // The outcome of the dial is not known here.
-            self.send(&encode_frame(CMD_SYNACK, id, &[])?).await?;
+            self.send_for(&slot.done, &encode_frame(CMD_SYNACK, id, &[])?)
+                .await?;
         }
         self.forward(id, relay_read, slot.done).await
     }
@@ -378,11 +410,11 @@ impl Shared {
                 result = app.read(&mut buf[FRAME_HEADER_LEN..]) => result?,
             };
             if n == 0 {
-                return self.send(&encode_frame(CMD_FIN, id, &[])?).await;
+                return self.send_for(&done, &encode_frame(CMD_FIN, id, &[])?).await;
             }
             // n <= relay_buffer_size() <= u16::MAX
             put_frame_header(&mut &mut buf[..], CMD_PSH, id, n as u16);
-            self.send(&buf[..FRAME_HEADER_LEN + n]).await?;
+            self.send_for(&done, &buf[..FRAME_HEADER_LEN + n]).await?;
         }
     }
 }
@@ -766,6 +798,44 @@ pub(super) mod tests {
         let opened = session.clone().open_stream(&destination()?, drop).await;
         assert!(opened.is_err());
         assert!(session.is_closed());
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stuck_send_of_an_ended_stream_closes_the_session() -> anyhow::Result<()>
+    {
+        let (client, mut server) = duplex(256);
+        let session =
+            Session::connect("test", Box::new(client), "secret", no_padding())
+                .await?;
+        let mut stream = session.clone().open_stream(&destination()?, drop).await?;
+        // More than the connection holds, and nobody reads it.
+        stream.write_all(&[0; 1024]).await?;
+        tokio::time::sleep(STALL_TIMEOUT * 2).await;
+        assert!(!session.is_closed(), "the stream has not ended");
+        write_frame(&mut server, CMD_FIN, 1, &[]).await?;
+        tokio::time::timeout(STALL_TIMEOUT * 2, session.closed()).await?;
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn heartbeat_replies_do_not_pile_up() -> anyhow::Result<()> {
+        let (client, mut server) = duplex(64);
+        let _session =
+            Session::connect("test", Box::new(client), "secret", no_padding())
+                .await?;
+        for _ in 0..100 {
+            write_frame(&mut server, CMD_HEART_REQUEST, 0, &[]).await?;
+        }
+        server.read_exact(&mut [0; 34]).await?;
+        let mut replies = 0;
+        while let Ok(frame) =
+            tokio::time::timeout(SYNACK_TIMEOUT, read_frame(&mut server)).await
+        {
+            assert_eq!(frame?, (CMD_HEART_RESPONSE, 0, vec![]));
+            replies += 1;
+        }
+        assert!((1..20).contains(&replies), "{replies} replies");
         Ok(())
     }
 
